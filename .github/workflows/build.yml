@@ -2017,6 +2017,7 @@ jobs:
           import SwiftUI
           import WatchKit
           import AVKit
+          import AVFoundation
 
           @main
           struct WristAudioWatchApp: App {
