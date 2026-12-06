@@ -1,0 +1,1436 @@
+name: Build WristAudio IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write app source and project
+        run: |
+          mkdir -p Shared Phone Watch Plists
+          cat > Shared/Core.swift <<'WAEOF'
+          import Foundation
+          import SwiftUI
+          import WatchConnectivity
+
+          // MARK: - Track
+
+          struct AudioTrack: Codable, Identifiable, Hashable {
+              var id: String
+              var title: String
+              var fileName: String
+              var duration: TimeInterval
+              var fileSize: Int64
+              var addedAt: Date
+          }
+
+          // MARK: - Settings (synced phone -> watch)
+
+          struct WASettings: Codable, Equatable {
+              var accent: String = "orange"
+              var speed: Double = 1.0
+              var autoplay: Bool = false
+              var haptics: Bool = true
+          }
+
+          final class SettingsStore: ObservableObject {
+              static let shared = SettingsStore()
+              @Published var settings: WASettings { didSet { save() } }
+              private let key = "wristaudio.settings"
+
+              init() {
+                  if let d = UserDefaults.standard.data(forKey: key),
+                     let s = try? JSONDecoder().decode(WASettings.self, from: d) {
+                      settings = s
+                  } else {
+                      settings = WASettings()
+                  }
+              }
+
+              private func save() {
+                  if let d = try? JSONEncoder().encode(settings) {
+                      UserDefaults.standard.set(d, forKey: key)
+                  }
+              }
+
+              var accentColor: Color {
+                  switch settings.accent {
+                  case "blue": return .blue
+                  case "green": return .green
+                  case "pink": return .pink
+                  case "purple": return .purple
+                  case "red": return .red
+                  default: return .orange
+                  }
+              }
+          }
+
+          // MARK: - Library (both platforms)
+
+          final class LibraryStore: ObservableObject {
+              static let shared = LibraryStore()
+
+              @Published private(set) var tracks: [AudioTrack] = []
+              #if os(iOS)
+              @Published private(set) var onWatch: Set<String> = []
+              @Published private(set) var sending: [String: Double] = [:]
+              #endif
+
+              let dir: URL
+              private let indexURL: URL
+              private let onWatchKey = "wristaudio.onWatch"
+
+              init() {
+                  let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  dir = docs.appendingPathComponent("Audio", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  indexURL = docs.appendingPathComponent("library.json")
+                  if let d = try? Data(contentsOf: indexURL),
+                     let t = try? JSONDecoder().decode([AudioTrack].self, from: d) {
+                      tracks = t
+                  }
+                  #if os(iOS)
+                  onWatch = Set(UserDefaults.standard.stringArray(forKey: onWatchKey) ?? [])
+                  #endif
+              }
+
+              func url(for track: AudioTrack) -> URL {
+                  dir.appendingPathComponent(track.fileName)
+              }
+
+              func track(byId id: String) -> AudioTrack? {
+                  tracks.first { $0.id == id }
+              }
+
+              private func save() {
+                  if let d = try? JSONEncoder().encode(tracks) {
+                      try? d.write(to: indexURL, options: .atomic)
+                  }
+                  #if os(iOS)
+                  UserDefaults.standard.set(Array(onWatch), forKey: onWatchKey)
+                  #endif
+              }
+
+              #if os(iOS)
+              func addImported(from src: URL, title: String, duration: TimeInterval) -> AudioTrack? {
+                  let id = UUID().uuidString
+                  let ext = src.pathExtension.isEmpty ? "m4a" : src.pathExtension
+                  let fileName = id + "." + ext
+                  let dst = dir.appendingPathComponent(fileName)
+                  do {
+                      if FileManager.default.fileExists(atPath: dst.path) {
+                          try FileManager.default.removeItem(at: dst)
+                      }
+                      try FileManager.default.copyItem(at: src, to: dst)
+                      let size = (try? FileManager.default.attributesOfItem(atPath: dst.path)[.size] as? Int64) ?? 0
+                      let track = AudioTrack(id: id, title: title, fileName: fileName,
+                                             duration: duration, fileSize: size, addedAt: Date())
+                      tracks.append(track)
+                      tracks.sort { $0.addedAt < $1.addedAt }
+                      save()
+                      return track
+                  } catch {
+                      return nil
+                  }
+              }
+              #endif
+
+              #if os(watchOS)
+              @discardableResult
+              func addReceived(_ track: AudioTrack, from tmp: URL) -> Bool {
+                  let dst = dir.appendingPathComponent(track.fileName)
+                  do {
+                      if FileManager.default.fileExists(atPath: dst.path) {
+                          try FileManager.default.removeItem(at: dst)
+                      }
+                      try FileManager.default.copyItem(at: tmp, to: dst)
+                      tracks.removeAll { $0.id == track.id }
+                      tracks.append(track)
+                      tracks.sort { $0.addedAt < $1.addedAt }
+                      save()
+                      return true
+                  } catch {
+                      return false
+                  }
+              }
+              #endif
+
+              /// Removes the track's local file and entry on this device only.
+              func removeLocal(id: String) {
+                  guard let t = track(byId: id) else { return }
+                  try? FileManager.default.removeItem(at: url(for: t))
+                  tracks.removeAll { $0.id == id }
+                  #if os(iOS)
+                  onWatch.remove(id)
+                  sending.removeValue(forKey: id)
+                  #endif
+                  save()
+              }
+
+              #if os(iOS)
+              func markOnWatch(_ id: String) {
+                  onWatch.insert(id)
+                  save()
+              }
+
+              func markOffWatch(_ id: String) {
+                  onWatch.remove(id)
+                  save()
+              }
+
+              func setSending(_ id: String, progress: Double?) {
+                  if let p = progress {
+                      sending[id] = p
+                  } else {
+                      sending.removeValue(forKey: id)
+                  }
+              }
+              #endif
+          }
+
+          // MARK: - Sync (phone <-> watch)
+
+          final class Sync: NSObject, ObservableObject, WCSessionDelegate {
+              static let shared = Sync()
+
+              @Published var incoming = 0
+              #if os(iOS)
+              @Published var watchReachable = false
+              private var transfers: [String: WCSessionFileTransfer] = [:]
+              private var pollTimer: Timer?
+              #endif
+
+              func start() {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.delegate = self
+                  WCSession.default.activate()
+              }
+
+              // MARK: Phone -> watch
+
+              #if os(iOS)
+              func send(_ track: AudioTrack) {
+                  guard WCSession.isSupported(),
+                        WCSession.default.activationState == .activated else { return }
+                  let url = LibraryStore.shared.url(for: track)
+                  guard FileManager.default.fileExists(atPath: url.path),
+                        let data = try? JSONEncoder().encode(track) else { return }
+                  let t = WCSession.default.transferFile(url, metadata: ["track": data])
+                  transfers[track.id] = t
+                  LibraryStore.shared.setSending(track.id, progress: 0)
+                  incoming = transfers.count
+                  pushContext()
+                  startPolling()
+              }
+
+              func sendAllMissing() {
+                  for t in LibraryStore.shared.tracks where !LibraryStore.shared.onWatch.contains(t.id) {
+                      if transfers[t.id] == nil { send(t) }
+                  }
+              }
+
+              func sendDelete(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["delete": id])
+              }
+
+              private func startPolling() {
+                  guard pollTimer == nil else { return }
+                  pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                      guard let self = self else { return }
+                      DispatchQueue.main.async {
+                          for (id, t) in self.transfers {
+                              LibraryStore.shared.setSending(id, progress: t.progress.fractionCompleted)
+                          }
+                      }
+                  }
+              }
+
+              private func stopPollingIfIdle() {
+                  if transfers.isEmpty {
+                      pollTimer?.invalidate()
+                      pollTimer = nil
+                  }
+              }
+
+              func pushSettings() {
+                  pushContext()
+              }
+
+              private func pushContext() {
+                  guard WCSession.isSupported(),
+                        WCSession.default.activationState == .activated else { return }
+                  var ctx: [String: Any] = ["incoming": transfers.count]
+                  if let d = try? JSONEncoder().encode(SettingsStore.shared.settings) {
+                      ctx["settings"] = d
+                  }
+                  try? WCSession.default.updateApplicationContext(ctx)
+              }
+              #endif
+
+              // MARK: Watch -> phone confirmations
+
+              #if os(watchOS)
+              func confirmAdded(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["added": id])
+              }
+
+              func confirmRemoved(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["removed": id])
+              }
+              #endif
+
+              // MARK: WCSessionDelegate
+
+              func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+                  DispatchQueue.main.async {
+                      #if os(iOS)
+                      self.watchReachable = session.isReachable
+                      self.pushContext()
+                      #else
+                      self.applyContext(session.receivedApplicationContext)
+                      #endif
+                  }
+              }
+
+              func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+                  DispatchQueue.main.async {
+                      #if os(watchOS)
+                      self.applyContext(applicationContext)
+                      #endif
+                  }
+              }
+
+              #if os(watchOS)
+              private func applyContext(_ ctx: [String: Any]) {
+                  if let d = ctx["settings"] as? Data,
+                     let s = try? JSONDecoder().decode(WASettings.self, from: d) {
+                      SettingsStore.shared.settings = s
+                  }
+                  if let n = ctx["incoming"] as? Int {
+                      incoming = n
+                  }
+              }
+              #endif
+
+              #if os(iOS)
+              func sessionReachabilityDidChange(_ session: WCSession) {
+                  DispatchQueue.main.async { self.watchReachable = session.isReachable }
+              }
+
+              func session(_ session: WCSession, didFinish fileTransfer: WCSessionFileTransfer, error: Error?) {
+                  let id = (fileTransfer.file.metadata?["track"] as? Data)
+                      .flatMap { try? JSONDecoder().decode(AudioTrack.self, from: $0) }?.id ?? ""
+                  DispatchQueue.main.async {
+                      self.transfers.removeValue(forKey: id)
+                      LibraryStore.shared.setSending(id, progress: nil)
+                      self.incoming = self.transfers.count
+                      self.pushContext()
+                      self.stopPollingIfIdle()
+                  }
+              }
+
+              func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+                  DispatchQueue.main.async {
+                      if let id = userInfo["added"] as? String {
+                          LibraryStore.shared.markOnWatch(id)
+                          LibraryStore.shared.setSending(id, progress: nil)
+                      }
+                      if let id = userInfo["removed"] as? String {
+                          LibraryStore.shared.markOffWatch(id)
+                      }
+                  }
+              }
+
+              func sessionDidBecomeInactive(_ session: WCSession) {}
+              func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+              #endif
+
+              #if os(watchOS)
+              func session(_ session: WCSession, didReceive file: WCSessionFile) {
+                  guard let data = file.metadata?["track"] as? Data,
+                        let track = try? JSONDecoder().decode(AudioTrack.self, from: data) else { return }
+                  // The temp file is deleted when this delegate returns, so copy now.
+                  let ok = LibraryStore.shared.addReceived(track, from: file.fileURL)
+                  DispatchQueue.main.async {
+                      if ok {
+                          self.confirmAdded(track.id)
+                          if SettingsStore.shared.settings.autoplay {
+                              AudioPlayer.shared.play(track)
+                          }
+                      }
+                  }
+              }
+
+              func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+                  DispatchQueue.main.async {
+                      if let id = userInfo["delete"] as? String {
+                          if AudioPlayer.shared.current?.id == id { AudioPlayer.shared.stop() }
+                          LibraryStore.shared.removeLocal(id: id)
+                      }
+                  }
+              }
+              #endif
+          }
+
+          // MARK: - Formatting helpers
+
+          func fmtTime(_ t: TimeInterval) -> String {
+              guard t.isFinite, t >= 0 else { return "0:00" }
+              let s = Int(t.rounded())
+              return String(format: "%d:%02d", s / 60, s % 60)
+          }
+
+          func fmtSize(_ bytes: Int64) -> String {
+              let mb = Double(bytes) / 1_000_000
+              if mb >= 1 { return String(format: "%.1f MB", mb) }
+              return String(format: "%.0f KB", Double(bytes) / 1000)
+          }
+          WAEOF
+          cat > Shared/Player.swift <<'WAEOF'
+          import Foundation
+          import AVFoundation
+          import MediaPlayer
+          import SwiftUI
+
+          // MARK: - Audio player (both platforms)
+
+          final class AudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+              static let shared = AudioPlayer()
+
+              @Published private(set) var current: AudioTrack?
+              @Published private(set) var isPlaying = false
+              @Published var currentTime: TimeInterval = 0
+              @Published var rate: Float = 1.0
+
+              private var player: AVAudioPlayer?
+              private var timer: Timer?
+              private let lastKey = "wristaudio.last"
+
+              override init() {
+                  super.init()
+                  rate = Float(SettingsStore.shared.settings.speed)
+                  restoreLast()
+              }
+
+              var duration: TimeInterval { player?.duration ?? current?.duration ?? 0 }
+
+              func attach(_ track: AudioTrack) {
+                  if current?.id == track.id, player != nil { return }
+                  stop()
+                  let url = LibraryStore.shared.url(for: track)
+                  guard FileManager.default.fileExists(atPath: url.path) else { return }
+                  do {
+                      #if os(iOS)
+                      try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                      #else
+                      try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+                      #endif
+                      try AVAudioSession.sharedInstance().setActive(true)
+                      let p = try AVAudioPlayer(contentsOf: url)
+                      p.delegate = self
+                      p.enableRate = true
+                      p.prepareToPlay()
+                      player = p
+                      current = track
+                      rate = Float(SettingsStore.shared.settings.speed)
+                      p.rate = rate
+                      currentTime = 0
+                      updateNowPlaying()
+                  } catch {
+                      player = nil
+                      current = nil
+                  }
+              }
+
+              func play(_ track: AudioTrack) {
+                  attach(track)
+                  resume()
+              }
+
+              func toggle() {
+                  if isPlaying { pause() } else { resume() }
+              }
+
+              func resume() {
+                  guard let p = player else {
+                      if let t = current { play(t) }
+                      return
+                  }
+                  p.rate = rate
+                  p.play()
+                  isPlaying = true
+                  startTimer()
+                  updateNowPlaying()
+                  remember()
+              }
+
+              func pause() {
+                  player?.pause()
+                  isPlaying = false
+                  stopTimer()
+                  updateNowPlaying()
+                  remember()
+              }
+
+              func stop() {
+                  player?.stop()
+                  player = nil
+                  isPlaying = false
+                  stopTimer()
+                  currentTime = 0
+                  MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                  UserDefaults.standard.removeObject(forKey: lastKey)
+              }
+
+              func seek(to t: TimeInterval) {
+                  player?.currentTime = max(0, min(t, duration))
+                  currentTime = player?.currentTime ?? 0
+                  updateNowPlaying()
+              }
+
+              func skip(by seconds: TimeInterval) {
+                  seek(to: (player?.currentTime ?? 0) + seconds)
+              }
+
+              func setRate(_ r: Float) {
+                  rate = r
+                  player?.rate = r
+                  updateNowPlaying()
+              }
+
+              var volume: Float {
+                  get { player?.volume ?? 1 }
+                  set { player?.volume = newValue }
+              }
+
+              func next() { step(1) }
+              func previous() {
+                  if (player?.currentTime ?? 0) > 3 { seek(to: 0); return }
+                  step(-1)
+              }
+
+              private func step(_ delta: Int) {
+                  guard let cur = current else { return }
+                  let tracks = LibraryStore.shared.tracks
+                  guard let i = tracks.firstIndex(of: cur) else { return }
+                  let j = i + delta
+                  guard tracks.indices.contains(j) else { return }
+                  play(tracks[j])
+              }
+
+              func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+                  DispatchQueue.main.async { self.next() }
+              }
+
+              // MARK: Timer / now playing / resume
+
+              private func startTimer() {
+                  stopTimer()
+                  timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                      guard let self = self else { return }
+                      DispatchQueue.main.async {
+                          self.currentTime = self.player?.currentTime ?? 0
+                          self.updateNowPlaying()
+                      }
+                  }
+              }
+
+              private func stopTimer() {
+                  timer?.invalidate()
+                  timer = nil
+              }
+
+              private func updateNowPlaying() {
+                  guard let t = current else { return }
+                  MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+                      MPMediaItemPropertyTitle: t.title,
+                      MPMediaItemPropertyPlaybackDuration: duration,
+                      MPNowPlayingInfoPropertyElapsedPlaybackTime: player?.currentTime ?? 0,
+                      MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? rate : 0
+                  ]
+              }
+
+              private func remember() {
+                  guard let t = current else { return }
+                  UserDefaults.standard.set(["id": t.id, "pos": player?.currentTime ?? 0], forKey: lastKey)
+              }
+
+              private func restoreLast() {
+                  guard let d = UserDefaults.standard.dictionary(forKey: lastKey),
+                        let id = d["id"] as? String,
+                        let t = LibraryStore.shared.track(byId: id) else { return }
+                  attach(t)
+                  if let pos = d["pos"] as? TimeInterval {
+                      seek(to: pos)
+                      pause()
+                  }
+              }
+
+              // MARK: Remote commands (iPhone lock screen / control center)
+
+              #if os(iOS)
+              func setupRemoteCommands() {
+                  let cc = MPRemoteCommandCenter.shared()
+                  cc.playCommand.addTarget { [weak self] _ in self?.resume(); return .success }
+                  cc.pauseCommand.addTarget { [weak self] _ in self?.pause(); return .success }
+                  cc.togglePlayPauseCommand.addTarget { [weak self] _ in self?.toggle(); return .success }
+                  cc.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
+                  cc.previousTrackCommand.addTarget { [weak self] _ in self?.previous(); return .success }
+                  cc.changePlaybackPositionCommand.addTarget { [weak self] e in
+                      guard let ev = e as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+                      self?.seek(to: ev.positionTime)
+                      return .success
+                  }
+              }
+              #endif
+          }
+
+          // MARK: - Duration probe (phone, at import time)
+
+          #if os(iOS)
+          func probeDuration(_ url: URL) -> TimeInterval {
+              if let p = try? AVAudioPlayer(contentsOf: url) {
+                  return p.duration
+              }
+              return 0
+          }
+          #endif
+          WAEOF
+          cat > Phone/PhoneApp.swift <<'WAEOF'
+          import SwiftUI
+          import UniformTypeIdentifiers
+
+          @main
+          struct WristAudioApp: App {
+              @StateObject private var settings = SettingsStore.shared
+              @StateObject private var library = LibraryStore.shared
+              @StateObject private var player = AudioPlayer.shared
+
+              init() {
+                  Sync.shared.start()
+                  AudioPlayer.shared.setupRemoteCommands()
+              }
+
+              var body: some Scene {
+                  WindowGroup {
+                      PhoneRootView()
+                          .environmentObject(settings)
+                          .environmentObject(library)
+                          .environmentObject(player)
+                          .preferredColorScheme(.dark)
+                  }
+              }
+          }
+
+          struct PhoneRootView: View {
+              @State private var tab = 0
+
+              var body: some View {
+                  TabView(selection: $tab) {
+                      LibraryView()
+                          .tabItem { Label("Library", systemImage: "music.note.list") }
+                          .tag(0)
+                      SettingsView()
+                          .tabItem { Label("Settings", systemImage: "gear") }
+                          .tag(1)
+                  }
+              }
+          }
+
+          // MARK: - Library
+
+          struct LibraryView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @EnvironmentObject var library: LibraryStore
+              @EnvironmentObject var player: AudioPlayer
+              @State private var importing = false
+              @State private var showPlayer = false
+              @State private var error: String?
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          if let e = error {
+                              Text(e).font(.footnote).foregroundColor(.red)
+                          }
+                          if library.tracks.isEmpty {
+                              Section {
+                                  VStack(spacing: 10) {
+                                      Image(systemName: "music.note")
+                                          .font(.largeTitle)
+                                          .foregroundColor(settings.accentColor)
+                                      Text("No audio yet")
+                                          .font(.headline)
+                                      Text("Import music, podcasts or lectures from Files, then send them to your watch.")
+                                          .font(.footnote)
+                                          .foregroundColor(.secondary)
+                                          .multilineTextAlignment(.center)
+                                      Button { importing = true } label: {
+                                          Label("Import audio", systemImage: "plus")
+                                      }
+                                      .buttonStyle(.borderedProminent)
+                                      .tint(settings.accentColor)
+                                  }
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 24)
+                              }
+                          }
+                          ForEach(library.tracks) { track in
+                              TrackRow(track: track)
+                                  .contentShape(Rectangle())
+                                  .onTapGesture {
+                                      player.play(track)
+                                      showPlayer = true
+                                  }
+                                  .swipeActions(edge: .trailing) {
+                                      Button(role: .destructive) {
+                                          delete(track)
+                                      } label: {
+                                          Label("Delete", systemImage: "trash")
+                                      }
+                                  }
+                                  .swipeActions(edge: .leading) {
+                                      if !library.onWatch.contains(track.id) {
+                                          Button {
+                                              Sync.shared.send(track)
+                                          } label: {
+                                              Label("To watch", systemImage: "applewatch")
+                                          }
+                                          .tint(settings.accentColor)
+                                      }
+                                  }
+                          }
+                      }
+                      .navigationTitle("Library")
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarLeading) {
+                              Button { importing = true } label: {
+                                  Image(systemName: "plus")
+                              }
+                          }
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button {
+                                  Sync.shared.sendAllMissing()
+                              } label: {
+                                  Label("Send all", systemImage: "applewatch.radiowaves.left.and.right")
+                              }
+                              .disabled(library.tracks.isEmpty)
+                          }
+                      }
+                      .fileImporter(isPresented: $importing, types: [.audio], allowsMultipleSelection: true) { result in
+                          importFiles(result)
+                      }
+                      .safeAreaInset(edge: .bottom) {
+                          if player.current != nil {
+                              MiniPlayerView(showPlayer: $showPlayer)
+                                  .padding(.horizontal)
+                                  .padding(.bottom, 4)
+                          }
+                      }
+                      .sheet(isPresented: $showPlayer) {
+                          NowPlayingView()
+                      }
+                  }
+              }
+
+              private func importFiles(_ result: Result<[URL], Error>) {
+                  switch result {
+                  case .failure(let err):
+                      error = err.localizedDescription
+                  case .success(let urls):
+                      error = nil
+                      var failed = 0
+                      for url in urls {
+                          let ok = url.startAccessingSecurityScopedResource()
+                          let title = url.deletingPathExtension().lastPathComponent
+                          let dur = probeDuration(url)
+                          if LibraryStore.shared.addImported(from: url, title: title, duration: dur) == nil {
+                              failed += 1
+                          }
+                          if ok { url.stopAccessingSecurityScopedResource() }
+                      }
+                      if failed > 0 {
+                          error = "\(failed) file(s) could not be imported."
+                      }
+                  }
+              }
+
+              private func delete(_ track: AudioTrack) {
+                  if player.current?.id == track.id { player.stop() }
+                  Sync.shared.sendDelete(track.id)
+                  LibraryStore.shared.removeLocal(id: track.id)
+              }
+          }
+
+          struct TrackRow: View {
+              @EnvironmentObject var settings: SettingsStore
+              @EnvironmentObject var library: LibraryStore
+              @EnvironmentObject var player: AudioPlayer
+              let track: AudioTrack
+
+              var body: some View {
+                  HStack(spacing: 12) {
+                      ZStack {
+                          RoundedRectangle(cornerRadius: 8)
+                              .fill(settings.accentColor.opacity(0.15))
+                              .frame(width: 42, height: 42)
+                          if player.current?.id == track.id, player.isPlaying {
+                              Image(systemName: "waveform")
+                                  .foregroundColor(settings.accentColor)
+                          } else {
+                              Image(systemName: "music.note")
+                                  .foregroundColor(settings.accentColor)
+                          }
+                      }
+                      VStack(alignment: .leading, spacing: 2) {
+                          Text(track.title).lineLimit(1)
+                          Text(fmtTime(track.duration) + " · " + fmtSize(track.fileSize))
+                              .font(.caption)
+                              .foregroundColor(.secondary)
+                      }
+                      Spacer()
+                      status
+                  }
+                  .padding(.vertical, 2)
+              }
+
+              @ViewBuilder
+              var status: some View {
+                  if let p = library.sending[track.id] {
+                      HStack(spacing: 6) {
+                          ProgressView(value: p)
+                              .frame(width: 44)
+                          Text("\(Int(p * 100))%")
+                              .font(.caption2)
+                              .foregroundColor(.secondary)
+                      }
+                  } else if library.onWatch.contains(track.id) {
+                      Image(systemName: "applewatch")
+                          .foregroundColor(.green)
+                  } else {
+                      Button {
+                          Sync.shared.send(track)
+                      } label: {
+                          Image(systemName: "arrow.up.circle")
+                              .foregroundColor(settings.accentColor)
+                      }
+                      .buttonStyle(.plain)
+                  }
+              }
+          }
+
+          // MARK: - Mini player
+
+          struct MiniPlayerView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @EnvironmentObject var player: AudioPlayer
+              @Binding var showPlayer: Bool
+
+              var body: some View {
+                  HStack(spacing: 12) {
+                      Button { showPlayer = true } label: {
+                          HStack(spacing: 10) {
+                              Image(systemName: "music.note")
+                                  .foregroundColor(settings.accentColor)
+                              Text(player.current?.title ?? "")
+                                  .lineLimit(1)
+                                  .foregroundColor(.primary)
+                          }
+                      }
+                      Spacer()
+                      Button { player.previous() } label: {
+                          Image(systemName: "backward.fill")
+                      }
+                      Button { player.toggle() } label: {
+                          Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                              .font(.title3)
+                      }
+                      Button { player.next() } label: {
+                          Image(systemName: "forward.fill")
+                      }
+                  }
+                  .padding(.horizontal, 14)
+                  .padding(.vertical, 10)
+                  .background(.ultraThinMaterial)
+                  .clipShape(RoundedRectangle(cornerRadius: 14))
+                  .shadow(radius: 4)
+              }
+          }
+
+          // MARK: - Now playing (expanded)
+
+          struct NowPlayingView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @EnvironmentObject var library: LibraryStore
+              @EnvironmentObject var player: AudioPlayer
+              @Environment(\.dismiss) private var dismiss
+              @State private var seeking = false
+              @State private var seekPos: Double = 0
+
+              private let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+              var body: some View {
+                  NavigationStack {
+                      VStack(spacing: 20) {
+                          Spacer()
+                          ZStack {
+                              RoundedRectangle(cornerRadius: 24)
+                                  .fill(LinearGradient(
+                                      colors: [settings.accentColor.opacity(0.8), settings.accentColor.opacity(0.3)],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+                              Image(systemName: "waveform")
+                                  .font(.system(size: 90))
+                                  .foregroundColor(.white.opacity(0.9))
+                          }
+                          .frame(maxWidth: 280, maxHeight: 280)
+                          .padding(.horizontal, 40)
+
+                          Text(player.current?.title ?? "Nothing playing")
+                              .font(.title3).bold()
+                              .lineLimit(2)
+                              .multilineTextAlignment(.center)
+                              .padding(.horizontal)
+
+                          VStack(spacing: 4) {
+                              Slider(value: Binding(
+                                  get: { seeking ? seekPos : player.currentTime },
+                                  set: { seekPos = $0 }
+                              ), in: 0...max(player.duration, 1), onEditingChanged: { editing in
+                                  seeking = editing
+                                  if !editing { player.seek(to: seekPos) }
+                              })
+                              .tint(settings.accentColor)
+                              HStack {
+                                  Text(fmtTime(seeking ? seekPos : player.currentTime))
+                                  Spacer()
+                                  Text("-" + fmtTime(max(player.duration - (seeking ? seekPos : player.currentTime), 0)))
+                              }
+                              .font(.caption).foregroundColor(.secondary)
+                          }
+                          .padding(.horizontal, 28)
+
+                          HStack(spacing: 26) {
+                              Button { player.skip(by: -15) } label: {
+                                  Image(systemName: "gobackward.15").font(.title2)
+                              }
+                              Button { player.previous() } label: {
+                                  Image(systemName: "backward.end.fill").font(.title2)
+                              }
+                              Button { player.toggle() } label: {
+                                  Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                      .font(.system(size: 64))
+                                      .foregroundColor(settings.accentColor)
+                              }
+                              Button { player.next() } label: {
+                                  Image(systemName: "forward.end.fill").font(.title2)
+                              }
+                              Button { player.skip(by: 15) } label: {
+                                  Image(systemName: "goforward.15").font(.title2)
+                              }
+                          }
+                          .foregroundColor(.primary)
+
+                          HStack(spacing: 24) {
+                              Menu {
+                                  ForEach(speeds, id: \.self) { s in
+                                      Button(String(format: "%.2gx", s)) { player.setRate(s) }
+                                  }
+                              } label: {
+                                  Text(String(format: "%.2gx", player.rate))
+                                      .font(.subheadline).bold()
+                                      .padding(.horizontal, 14).padding(.vertical, 8)
+                                      .background(Color.secondary.opacity(0.15))
+                                      .clipShape(Capsule())
+                              }
+                              if let t = player.current, !library.onWatch.contains(t.id), library.sending[t.id] == nil {
+                                  Button {
+                                      Sync.shared.send(t)
+                                  } label: {
+                                      Label("Send to watch", systemImage: "applewatch")
+                                          .font(.subheadline)
+                                  }
+                                  .buttonStyle(.bordered)
+                                  .tint(settings.accentColor)
+                              }
+                          }
+
+                          Spacer()
+                      }
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button { dismiss() } label: {
+                                  Image(systemName: "chevron.down.circle.fill")
+                                      .foregroundColor(.secondary)
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          // MARK: - Settings
+
+          struct SettingsView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @EnvironmentObject var library: LibraryStore
+              @ObservedObject private var sync = Sync.shared
+
+              private let accents = ["orange", "blue", "green", "pink", "purple", "red"]
+              private let speeds = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("Appearance") {
+                              Picker("Accent color", selection: $settings.settings.accent) {
+                                  ForEach(accents, id: \.self) { a in
+                                      Text(a.capitalized).tag(a)
+                                  }
+                              }
+                          }
+                          Section("Playback") {
+                              Picker("Default speed", selection: $settings.settings.speed) {
+                                  ForEach(speeds, id: \.self) { s in
+                                      Text(String(format: "%.2gx", s)).tag(s)
+                                  }
+                              }
+                              Toggle("Haptics on watch", isOn: $settings.settings.haptics)
+                          }
+                          Section("Watch") {
+                              Toggle("Play automatically after transfer", isOn: $settings.settings.autoplay)
+                              HStack {
+                                  Text("On watch")
+                                  Spacer()
+                                  Text("\(library.onWatch.count) of \(library.tracks.count)")
+                                      .foregroundColor(.secondary)
+                              }
+                              Button {
+                                  Sync.shared.sendAllMissing()
+                              } label: {
+                                  Label("Send missing to watch", systemImage: "applewatch.radiowaves.left.and.right")
+                              }
+                              .disabled(library.tracks.isEmpty)
+                          }
+                          Section {
+                              HStack {
+                                  Text("Connection")
+                                  Spacer()
+                                  Text(sync.watchReachable ? "Watch nearby" : "Watch not reachable")
+                                      .foregroundColor(sync.watchReachable ? .green : .secondary)
+                              }
+                              Text("Transfers queue in the background and finish even if the watch app is closed.")
+                                  .font(.footnote)
+                                  .foregroundColor(.secondary)
+                          }
+                      }
+                      .navigationTitle("Settings")
+                      .onChange(of: settings.settings) { _ in
+                          Sync.shared.pushSettings()
+                      }
+                  }
+              }
+          }
+          WAEOF
+          cat > Watch/WatchApp.swift <<'WAEOF'
+          import SwiftUI
+          import WatchKit
+
+          @main
+          struct WristAudioWatchApp: App {
+              @StateObject private var settings = SettingsStore.shared
+              @StateObject private var library = LibraryStore.shared
+              @StateObject private var player = AudioPlayer.shared
+
+              init() {
+                  Sync.shared.start()
+              }
+
+              var body: some Scene {
+                  WindowGroup {
+                      WatchLibraryView()
+                          .environmentObject(settings)
+                          .environmentObject(library)
+                          .environmentObject(player)
+                  }
+              }
+          }
+
+          struct WatchLibraryView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @EnvironmentObject var library: LibraryStore
+              @EnvironmentObject var player: AudioPlayer
+              @ObservedObject private var sync = Sync.shared
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          if sync.incoming > 0 {
+                              HStack(spacing: 6) {
+                                  ProgressView()
+                                  Text("Receiving \(sync.incoming)…")
+                                      .font(.caption)
+                                      .foregroundColor(.secondary)
+                              }
+                          }
+                          if library.tracks.isEmpty && sync.incoming == 0 {
+                              VStack(spacing: 6) {
+                                  Image(systemName: "music.note")
+                                      .foregroundColor(settings.accentColor)
+                                  Text("No audio yet")
+                                      .font(.caption)
+                                  Text("Send audio from the iPhone app.")
+                                      .font(.caption2)
+                                      .foregroundColor(.secondary)
+                                      .multilineTextAlignment(.center)
+                              }
+                              .frame(maxWidth: .infinity)
+                              .padding(.vertical, 12)
+                          }
+                          ForEach(library.tracks) { track in
+                              NavigationLink {
+                                  WatchPlayerView(track: track)
+                              } label: {
+                                  HStack(spacing: 8) {
+                                      if player.current?.id == track.id, player.isPlaying {
+                                          Image(systemName: "waveform")
+                                              .foregroundColor(settings.accentColor)
+                                              .font(.caption)
+                                      }
+                                      VStack(alignment: .leading, spacing: 1) {
+                                          Text(track.title)
+                                              .font(.caption)
+                                              .lineLimit(2)
+                                          Text(fmtTime(track.duration))
+                                              .font(.caption2)
+                                              .foregroundColor(.secondary)
+                                      }
+                                  }
+                              }
+                          }
+                          .onDelete { offsets in
+                              for i in offsets {
+                                  delete(library.tracks[i])
+                              }
+                          }
+                      }
+                      .navigationTitle("WristAudio")
+                      .toolbar {
+                          ToolbarItem(placement: .topBarTrailing) {
+                              NavigationLink {
+                                  WatchSettingsView()
+                              } label: {
+                                  Image(systemName: "gear")
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private func delete(_ track: AudioTrack) {
+                  if player.current?.id == track.id { player.stop() }
+                  LibraryStore.shared.removeLocal(id: track.id)
+                  Sync.shared.confirmRemoved(track.id)
+              }
+          }
+
+          struct WatchPlayerView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @EnvironmentObject var player: AudioPlayer
+              let track: AudioTrack
+              @State private var volume: Double = 1.0
+
+              private let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+              var body: some View {
+                  ScrollView {
+                      VStack(spacing: 10) {
+                          Text(track.title)
+                              .font(.headline)
+                              .lineLimit(2)
+                              .multilineTextAlignment(.center)
+
+                          VStack(spacing: 2) {
+                              Slider(value: Binding(
+                                  get: { player.current?.id == track.id ? player.currentTime : 0 },
+                                  set: { player.seek(to: $0) }
+                              ), in: 0...max(track.duration, 1))
+                              .tint(settings.accentColor)
+                              HStack {
+                                  Text(fmtTime(player.current?.id == track.id ? player.currentTime : 0))
+                                  Spacer()
+                                  Text(fmtTime(track.duration))
+                              }
+                              .font(.caption2)
+                              .foregroundColor(.secondary)
+                          }
+
+                          HStack(spacing: 18) {
+                              Button { player.skip(by: -15) } label: {
+                                  Image(systemName: "gobackward.15")
+                              }
+                              Button {
+                                  tap {
+                                      if player.current?.id == track.id {
+                                          player.toggle()
+                                      } else {
+                                          player.play(track)
+                                      }
+                                  }
+                              } label: {
+                                  Image(systemName: (player.current?.id == track.id && player.isPlaying) ? "pause.fill" : "play.fill")
+                                      .font(.title)
+                                      .foregroundColor(settings.accentColor)
+                              }
+                              Button { player.skip(by: 15) } label: {
+                                  Image(systemName: "goforward.15")
+                              }
+                          }
+
+                          HStack(spacing: 14) {
+                              Button {
+                                  tap { player.previous() }
+                              } label: {
+                                  Image(systemName: "backward.end.fill")
+                              }
+                              Button {
+                                  tap { cycleSpeed() }
+                              } label: {
+                                  Text(String(format: "%.2gx", player.rate))
+                                      .font(.caption).bold()
+                              }
+                              Button {
+                                  tap { player.next() }
+                              } label: {
+                                  Image(systemName: "forward.end.fill")
+                              }
+                          }
+
+                          HStack(spacing: 8) {
+                              Image(systemName: "speaker.fill")
+                                  .font(.caption2)
+                                  .foregroundColor(.secondary)
+                              Slider(value: $volume, in: 0...1)
+                                  .tint(settings.accentColor)
+                                  .onChange(of: volume) { v in
+                                      player.volume = Float(v)
+                                  }
+                              Image(systemName: "speaker.wave.3.fill")
+                                  .font(.caption2)
+                                  .foregroundColor(.secondary)
+                          }
+                      }
+                      .padding(.horizontal, 4)
+                  }
+                  .onAppear {
+                      volume = Double(player.volume)
+                      if player.current?.id != track.id {
+                          player.attach(track)
+                      }
+                  }
+              }
+
+              private func cycleSpeed() {
+                  guard let i = speeds.firstIndex(of: player.rate) else {
+                      player.setRate(1.0)
+                      return
+                  }
+                  player.setRate(speeds[(i + 1) % speeds.count])
+              }
+
+              private func tap(_ action: () -> Void) {
+                  if settings.settings.haptics {
+                      WKInterfaceDevice.current().play(.click)
+                  }
+                  action()
+              }
+          }
+
+          struct WatchSettingsView: View {
+              @EnvironmentObject var settings: SettingsStore
+
+              var body: some View {
+                  List {
+                      Section("Synced from iPhone") {
+                          HStack {
+                              Text("Accent")
+                              Spacer()
+                              Text(settings.settings.accent.capitalized)
+                                  .foregroundColor(.secondary)
+                          }
+                          HStack {
+                              Text("Speed")
+                              Spacer()
+                              Text(String(format: "%.2gx", settings.settings.speed))
+                                  .foregroundColor(.secondary)
+                          }
+                          HStack {
+                              Text("Auto-play")
+                              Spacer()
+                              Text(settings.settings.autoplay ? "On" : "Off")
+                                  .foregroundColor(.secondary)
+                          }
+                          HStack {
+                              Text("Haptics")
+                              Spacer()
+                              Text(settings.settings.haptics ? "On" : "Off")
+                                  .foregroundColor(.secondary)
+                          }
+                      }
+                      Section {
+                          Text("Change these in the iPhone app, Settings tab.")
+                              .font(.caption2)
+                              .foregroundColor(.secondary)
+                      }
+                  }
+                  .navigationTitle("Settings")
+              }
+          }
+          WAEOF
+          cat > project.yml <<'WAEOF'
+          name: WristAudio
+          options:
+            bundleIdPrefix: com.amessnerdev
+            deploymentTarget:
+              iOS: "16.0"
+              watchOS: "9.0"
+          targets:
+            WristAudio:
+              type: application
+              platform: iOS
+              sources:
+                - Shared
+                - Phone
+              dependencies:
+                - target: WristAudioWatch
+              info:
+                path: Plists/Phone.plist
+                properties:
+                  CFBundleDisplayName: WristAudio
+                  CFBundleShortVersionString: "$(MARKETING_VERSION)"
+                  CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+                  UILaunchScreen: {}
+                  UIApplicationSceneManifest:
+                    UIApplicationSupportsMultipleScenes: false
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+                  UIBackgroundModes: [audio]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.wristaudio
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+            WristAudioWatch:
+              type: application
+              platform: watchOS
+              sources:
+                - Shared
+                - Watch
+              info:
+                path: Plists/Watch.plist
+                properties:
+                  CFBundleDisplayName: WristAudio
+                  CFBundleShortVersionString: "$(MARKETING_VERSION)"
+                  CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+                  WKApplication: true
+                  WKCompanionAppBundleIdentifier: com.amessnerdev.wristaudio
+                  WKRunsIndependentlyOfCompanionApp: true
+                  WKBackgroundModes: [audio]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.wristaudio.watchkitapp
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  SWIFT_VERSION: "5.0"
+          WAEOF
+          cat > make_icon.py <<'WAEOF'
+          import zlib, struct, os
+          N = 1024
+          BG = (0x14, 0x14, 0x18)
+          AC = (0xF5, 0x8A, 0x1F)  # orange
+
+          # Waveform bars: heights across the icon
+          bars = 7
+          gap = 28
+          bar_w = 84
+          total_w = bars * bar_w + (bars - 1) * gap
+          x0 = (N - total_w) // 2
+          heights = [300, 470, 640, 780, 640, 470, 300]
+
+          rows = []
+          for y in range(N):
+              row = bytearray()
+              for x in range(N):
+                  on = False
+                  for i, h in enumerate(heights):
+                      bx = x0 + i * (bar_w + gap)
+                      ytop = (N - h) // 2
+                      if bx <= x < bx + bar_w and ytop <= y < ytop + h:
+                          on = True
+                          break
+                  row += bytes(AC if on else BG)
+              rows.append(b"\x00" + bytes(row))
+          raw = b"".join(rows)
+
+          def chunk(t, d):
+              c = struct.pack(">I", len(d)) + t + d
+              return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+          d = "Phone/Assets.xcassets/AppIcon.appiconset"
+          os.makedirs(d, exist_ok=True)
+          open(d + "/icon.png", "wb").write(png)
+          open(d + "/Contents.json", "w").write('{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}')
+          open("Phone/Assets.xcassets/Contents.json", "w").write('{"info":{"author":"xcode","version":1}}')
+          WAEOF
+
+      - name: Make icons
+        run: python3 make_icon.py
+
+      - name: Generate Xcode project
+        run: |
+          set -o pipefail
+          brew install xcodegen
+          xcodegen generate 2>&1 | tee xcodegen.log
+
+      - name: Build unsigned app with embedded watch app
+        run: |
+          set -o pipefail
+          xcodebuild -project WristAudio.xcodeproj -scheme WristAudio -configuration Release             -destination 'generic/platform=iOS' -derivedDataPath build             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""             build 2>&1 | tee build.log | tail -30
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/WristAudio.app Payload/
+          ls Payload/WristAudio.app/Watch
+          zip -qry WristAudio.ipa Payload
+          ls -la WristAudio.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WristAudio-ipa
+          path: WristAudio.ipa
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" WristAudio.ipa             --title "WristAudio build ${{ github.run_number }}"             --notes "Unsigned iOS app with embedded watch app. Sign and install with WatchBridge or Sideloadly."
+
+      - name: Show errors
+        if: failure()
+        run: |
+          cat xcodegen.log build.log 2>/dev/null | grep -E "error|Error" | sort -u | head -9 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
