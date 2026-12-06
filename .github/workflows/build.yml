@@ -729,7 +729,7 @@ jobs:
                               .disabled(library.tracks.isEmpty)
                           }
                       }
-                      .fileImporter(isPresented: $importing, types: [.audio], allowsMultipleSelection: true) { result in
+                      .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
                           importFiles(result)
                       }
                       .safeAreaInset(edge: .bottom) {
