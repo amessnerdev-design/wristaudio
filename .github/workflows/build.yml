@@ -40,6 +40,18 @@ jobs:
               var speed: Double = 1.0
               var autoplay: Bool = false
               var haptics: Bool = true
+              var speakerFallback: Bool = false
+
+              init() {}
+
+              init(from decoder: Decoder) throws {
+                  let c = try decoder.container(keyedBy: CodingKeys.self)
+                  accent = try c.decodeIfPresent(String.self, forKey: .accent) ?? "orange"
+                  speed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? 1.0
+                  autoplay = try c.decodeIfPresent(Bool.self, forKey: .autoplay) ?? false
+                  haptics = try c.decodeIfPresent(Bool.self, forKey: .haptics) ?? true
+                  speakerFallback = try c.decodeIfPresent(Bool.self, forKey: .speakerFallback) ?? false
+              }
           }
 
           final class SettingsStore: ObservableObject {
@@ -285,6 +297,16 @@ jobs:
                   WCSession.default.transferUserInfo(["added": id])
               }
 
+              func confirmDocAdded(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["docAdded": id])
+              }
+
+              func confirmDocRemoved(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["docRemoved": id])
+              }
+
               func confirmRemoved(_ id: String) {
                   guard WCSession.isSupported() else { return }
                   WCSession.default.transferUserInfo(["removed": id])
@@ -350,6 +372,12 @@ jobs:
                       if let id = userInfo["removed"] as? String {
                           LibraryStore.shared.markOffWatch(id)
                       }
+                      if let id = userInfo["docAdded"] as? String {
+                          DocStore.shared.markOnWatch(id)
+                      }
+                      if let id = userInfo["docRemoved"] as? String {
+                          DocStore.shared.markOffWatch(id)
+                      }
                   }
               }
 
@@ -359,6 +387,12 @@ jobs:
 
               #if os(watchOS)
               func session(_ session: WCSession, didReceive file: WCSessionFile) {
+                  if let dd = file.metadata?["doc"] as? Data,
+                     let doc = try? JSONDecoder().decode(DocItem.self, from: dd) {
+                      let ok = DocStore.shared.addReceived(doc, from: file.fileURL)
+                      if ok { DispatchQueue.main.async { self.confirmDocAdded(doc.id) } }
+                      return
+                  }
                   guard let data = file.metadata?["track"] as? Data,
                         let track = try? JSONDecoder().decode(AudioTrack.self, from: data) else { return }
                   // The temp file is deleted when this delegate returns, so copy now.
@@ -375,6 +409,9 @@ jobs:
 
               func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
                   DispatchQueue.main.async {
+                      if let id = userInfo["deleteDoc"] as? String {
+                          DocStore.shared.removeLocal(id: id)
+                      }
                       if let id = userInfo["delete"] as? String {
                           if AudioPlayer.shared.current?.id == id { AudioPlayer.shared.stop() }
                           LibraryStore.shared.removeLocal(id: id)
@@ -413,6 +450,7 @@ jobs:
               @Published private(set) var isPlaying = false
               @Published var currentTime: TimeInterval = 0
               @Published var rate: Float = 1.0
+              @Published var notice: String?
 
               private var player: AVAudioPlayer?
               private var timer: Timer?
@@ -468,6 +506,14 @@ jobs:
                       if let t = current { play(t) }
                       return
                   }
+                  #if os(watchOS)
+                  if !SettingsStore.shared.settings.speakerFallback && !headphonesConnected() {
+                      notice = "No headphones connected. Connect Bluetooth headphones, or turn on Speaker fallback in the iPhone app settings."
+                      isPlaying = false
+                      return
+                  }
+                  #endif
+                  notice = nil
                   p.rate = rate
                   p.play()
                   isPlaying = true
@@ -475,6 +521,13 @@ jobs:
                   updateNowPlaying()
                   remember()
               }
+
+              #if os(watchOS)
+              private func headphonesConnected() -> Bool {
+                  let wanted: [AVAudioSession.Port] = [.bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .headphones, .airPlay]
+                  return AVAudioSession.sharedInstance().currentRoute.outputs.contains { wanted.contains($0.portType) }
+              }
+              #endif
 
               func pause() {
                   player?.pause()
@@ -608,6 +661,130 @@ jobs:
           }
           #endif
           WAEOF
+          cat > Shared/Docs.swift <<'WAEOF'
+          import Foundation
+          import SwiftUI
+          #if os(iOS)
+          import PDFKit
+          #endif
+
+          // MARK: - Documents (PDF / text)
+
+          struct DocItem: Codable, Identifiable, Hashable {
+              var id: String
+              var title: String
+              var fileName: String
+              var kind: String   // "pdf" or "txt"
+              var fileSize: Int64
+              var addedAt: Date
+          }
+
+          final class DocStore: ObservableObject {
+              static let shared = DocStore()
+
+              @Published private(set) var docs: [DocItem] = []
+              #if os(iOS)
+              @Published private(set) var onWatch: Set<String> = []
+              #endif
+
+              let dir: URL
+              private let indexURL: URL
+              private let onWatchKey = "wristaudio.docsOnWatch"
+
+              init() {
+                  let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  dir = base.appendingPathComponent("Docs", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  indexURL = base.appendingPathComponent("docs.json")
+                  if let d = try? Data(contentsOf: indexURL),
+                     let t = try? JSONDecoder().decode([DocItem].self, from: d) {
+                      docs = t
+                  }
+                  #if os(iOS)
+                  onWatch = Set(UserDefaults.standard.stringArray(forKey: onWatchKey) ?? [])
+                  #endif
+              }
+
+              func url(for d: DocItem) -> URL { dir.appendingPathComponent(d.fileName) }
+
+              func text(for d: DocItem) -> String {
+                  guard let data = try? Data(contentsOf: url(for: d)) else { return "" }
+                  return String(data: data, encoding: .utf8)
+                      ?? String(data: data, encoding: .isoLatin1)
+                      ?? ""
+              }
+
+              private func save() {
+                  if let d = try? JSONEncoder().encode(docs) {
+                      try? d.write(to: indexURL, options: .atomic)
+                  }
+                  #if os(iOS)
+                  UserDefaults.standard.set(Array(onWatch), forKey: onWatchKey)
+                  #endif
+              }
+
+              func removeLocal(id: String) {
+                  guard let d = docs.first(where: { $0.id == id }) else { return }
+                  try? FileManager.default.removeItem(at: url(for: d))
+                  docs.removeAll { $0.id == id }
+                  #if os(iOS)
+                  onWatch.remove(id)
+                  #endif
+                  save()
+              }
+
+              #if os(iOS)
+              func addImported(from src: URL) -> DocItem? {
+                  let ext = src.pathExtension.lowercased()
+                  let kind = ext == "pdf" ? "pdf" : "txt"
+                  let id = UUID().uuidString
+                  let fileName = id + "." + (kind == "pdf" ? "pdf" : "txt")
+                  let dst = dir.appendingPathComponent(fileName)
+                  do {
+                      try FileManager.default.copyItem(at: src, to: dst)
+                      let size = (try? FileManager.default.attributesOfItem(atPath: dst.path)[.size] as? Int64) ?? 0
+                      let item = DocItem(id: id, title: src.deletingPathExtension().lastPathComponent,
+                                         fileName: fileName, kind: kind, fileSize: size, addedAt: Date())
+                      docs.append(item)
+                      save()
+                      return item
+                  } catch {
+                      return nil
+                  }
+              }
+
+              func markOnWatch(_ id: String) { onWatch.insert(id); save() }
+              func markOffWatch(_ id: String) { onWatch.remove(id); save() }
+
+              /// Plain text version of a document, used for the watch.
+              func plainText(for d: DocItem) -> String {
+                  if d.kind == "pdf" {
+                      return PDFDocument(url: url(for: d))?.string ?? ""
+                  }
+                  return text(for: d)
+              }
+              #endif
+
+              #if os(watchOS)
+              @discardableResult
+              func addReceived(_ d: DocItem, from tmp: URL) -> Bool {
+                  let dst = dir.appendingPathComponent(d.fileName)
+                  do {
+                      if FileManager.default.fileExists(atPath: dst.path) {
+                          try FileManager.default.removeItem(at: dst)
+                      }
+                      try FileManager.default.copyItem(at: tmp, to: dst)
+                      docs.removeAll { $0.id == d.id }
+                      docs.append(d)
+                      save()
+                      return true
+                  } catch {
+                      return false
+                  }
+              }
+              #endif
+          }
+          WAEOF
           cat > Phone/PhoneApp.swift <<'WAEOF'
           import SwiftUI
           import UniformTypeIdentifiers
@@ -642,6 +819,9 @@ jobs:
                       LibraryView()
                           .tabItem { Label("Library", systemImage: "music.note.list") }
                           .tag(0)
+                      DocsView()
+                          .tabItem { Label("Files", systemImage: "doc.text") }
+                          .tag(2)
                       SettingsView()
                           .tabItem { Label("Settings", systemImage: "gear") }
                           .tag(1)
@@ -942,6 +1122,16 @@ jobs:
                           }
                           .foregroundColor(.primary)
 
+                          HStack(spacing: 10) {
+                              Image(systemName: "speaker.fill")
+                                  .font(.caption).foregroundColor(.secondary)
+                              SystemVolumeSlider()
+                                  .frame(height: 34)
+                              Image(systemName: "speaker.wave.3.fill")
+                                  .font(.caption).foregroundColor(.secondary)
+                          }
+                          .padding(.horizontal, 28)
+
                           HStack(spacing: 24) {
                               Menu {
                                   ForEach(speeds, id: \.self) { s in
@@ -1010,6 +1200,10 @@ jobs:
                           }
                           Section("Watch") {
                               Toggle("Play automatically after transfer", isOn: $settings.settings.autoplay)
+                              Toggle("Speaker fallback", isOn: $settings.settings.speakerFallback)
+                              Text("Off: the watch only plays through headphones. On: it plays from the watch speaker when no headphones are connected.")
+                                  .font(.footnote)
+                                  .foregroundColor(.secondary)
                               HStack {
                                   Text("On watch")
                                   Spacer()
@@ -1038,6 +1232,191 @@ jobs:
                       .navigationTitle("Settings")
                       .onChange(of: settings.settings) { _ in
                           Sync.shared.pushSettings()
+                      }
+                  }
+              }
+          }
+          WAEOF
+          cat > Phone/Docs.swift <<'WAEOF'
+          import SwiftUI
+          import UniformTypeIdentifiers
+          import PDFKit
+          import MediaPlayer
+          import WatchConnectivity
+
+          // MARK: - Sending documents to the watch
+
+          extension Sync {
+              func sendDoc(_ d: DocItem) {
+                  guard WCSession.isSupported(),
+                        WCSession.default.activationState == .activated else { return }
+                  let text = DocStore.shared.plainText(for: d)
+                  let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(d.id + ".txt")
+                  guard (try? text.write(to: tmp, atomically: true, encoding: .utf8)) != nil else { return }
+                  var wd = d
+                  wd.fileName = d.id + ".txt"
+                  wd.kind = "txt"
+                  guard let meta = try? JSONEncoder().encode(wd) else { return }
+                  _ = WCSession.default.transferFile(tmp, metadata: ["doc": meta])
+              }
+
+              func sendDeleteDoc(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["deleteDoc": id])
+              }
+          }
+
+          // MARK: - System volume slider
+
+          struct SystemVolumeSlider: UIViewRepresentable {
+              func makeUIView(context: Context) -> MPVolumeView {
+                  MPVolumeView(frame: .zero)
+              }
+              func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+          }
+
+          // MARK: - Files tab
+
+          struct DocsView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @ObservedObject private var store = DocStore.shared
+              @State private var importing = false
+              @State private var error: String?
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          if let e = error {
+                              Text(e).font(.footnote).foregroundColor(.red)
+                          }
+                          if store.docs.isEmpty {
+                              Section {
+                                  VStack(spacing: 10) {
+                                      Image(systemName: "doc.text")
+                                          .font(.largeTitle)
+                                          .foregroundColor(settings.accentColor)
+                                      Text("No files yet").font(.headline)
+                                      Text("Import PDF or text files to read here, or send the text to your watch.")
+                                          .font(.footnote)
+                                          .foregroundColor(.secondary)
+                                          .multilineTextAlignment(.center)
+                                      Button { importing = true } label: {
+                                          Label("Import file", systemImage: "plus")
+                                      }
+                                      .buttonStyle(.borderedProminent)
+                                      .tint(settings.accentColor)
+                                  }
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 24)
+                              }
+                          }
+                          ForEach(store.docs) { d in
+                              NavigationLink {
+                                  DocReaderView(doc: d)
+                              } label: {
+                                  HStack(spacing: 12) {
+                                      ZStack {
+                                          RoundedRectangle(cornerRadius: 8)
+                                              .fill(settings.accentColor.opacity(0.15))
+                                              .frame(width: 42, height: 42)
+                                          Image(systemName: d.kind == "pdf" ? "doc.richtext" : "doc.text")
+                                              .foregroundColor(settings.accentColor)
+                                      }
+                                      VStack(alignment: .leading, spacing: 2) {
+                                          Text(d.title).lineLimit(1)
+                                          Text(d.kind.uppercased() + " · " + fmtSize(d.fileSize))
+                                              .font(.caption)
+                                              .foregroundColor(.secondary)
+                                      }
+                                      Spacer()
+                                      if store.onWatch.contains(d.id) {
+                                          Image(systemName: "applewatch").foregroundColor(.green)
+                                      }
+                                  }
+                              }
+                              .swipeActions(edge: .trailing) {
+                                  Button(role: .destructive) {
+                                      Sync.shared.sendDeleteDoc(d.id)
+                                      store.removeLocal(id: d.id)
+                                  } label: { Label("Delete", systemImage: "trash") }
+                              }
+                              .swipeActions(edge: .leading) {
+                                  Button {
+                                      Sync.shared.sendDoc(d)
+                                  } label: { Label("To watch", systemImage: "applewatch") }
+                                  .tint(settings.accentColor)
+                              }
+                          }
+                      }
+                      .navigationTitle("Files")
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarLeading) {
+                              Button { importing = true } label: { Image(systemName: "plus") }
+                          }
+                      }
+                      .fileImporter(isPresented: $importing,
+                                    allowedContentTypes: [.pdf, .plainText],
+                                    allowsMultipleSelection: true) { result in
+                          switch result {
+                          case .failure(let err):
+                              error = err.localizedDescription
+                          case .success(let urls):
+                              error = nil
+                              var failed = 0
+                              for url in urls {
+                                  let ok = url.startAccessingSecurityScopedResource()
+                                  if DocStore.shared.addImported(from: url) == nil { failed += 1 }
+                                  if ok { url.stopAccessingSecurityScopedResource() }
+                              }
+                              if failed > 0 { error = "\(failed) file(s) could not be imported." }
+                          }
+                      }
+                  }
+              }
+          }
+
+          // MARK: - Reader
+
+          struct PDFKitView: UIViewRepresentable {
+              let url: URL
+              func makeUIView(context: Context) -> PDFView {
+                  let v = PDFView()
+                  v.autoScales = true
+                  v.document = PDFDocument(url: url)
+                  return v
+              }
+              func updateUIView(_ uiView: PDFView, context: Context) {}
+          }
+
+          struct DocReaderView: View {
+              @EnvironmentObject var settings: SettingsStore
+              let doc: DocItem
+              @State private var fontSize: Double = 17
+
+              var body: some View {
+                  Group {
+                      if doc.kind == "pdf" {
+                          PDFKitView(url: DocStore.shared.url(for: doc))
+                              .ignoresSafeArea(edges: .bottom)
+                      } else {
+                          ScrollView {
+                              Text(DocStore.shared.text(for: doc))
+                                  .font(.system(size: fontSize))
+                                  .frame(maxWidth: .infinity, alignment: .leading)
+                                  .padding()
+                                  .textSelection(.enabled)
+                          }
+                      }
+                  }
+                  .navigationTitle(doc.title)
+                  .navigationBarTitleDisplayMode(.inline)
+                  .toolbar {
+                      ToolbarItemGroup(placement: .navigationBarTrailing) {
+                          if doc.kind != "pdf" {
+                              Button { fontSize = max(11, fontSize - 2) } label: { Image(systemName: "textformat.size.smaller") }
+                              Button { fontSize = min(34, fontSize + 2) } label: { Image(systemName: "textformat.size.larger") }
+                          }
+                          Button { Sync.shared.sendDoc(doc) } label: { Image(systemName: "applewatch") }
                       }
                   }
               }
@@ -1123,6 +1502,11 @@ jobs:
                               for i in offsets {
                                   delete(library.tracks[i])
                               }
+                          }
+                          NavigationLink {
+                              WatchDocsView()
+                          } label: {
+                              Label("Documents", systemImage: "doc.text")
                           }
                           NavigationLink {
                               WatchSettingsView()
@@ -1213,6 +1597,13 @@ jobs:
                               }
                           }
 
+                          if let n = player.notice {
+                              Text(n)
+                                  .font(.caption2)
+                                  .foregroundColor(.orange)
+                                  .multilineTextAlignment(.center)
+                          }
+
                           HStack(spacing: 8) {
                               Image(systemName: "speaker.fill")
                                   .font(.caption2)
@@ -1278,6 +1669,12 @@ jobs:
                                   .foregroundColor(.secondary)
                           }
                           HStack {
+                              Text("Speaker fallback")
+                              Spacer()
+                              Text(settings.settings.speakerFallback ? "On" : "Off")
+                                  .foregroundColor(.secondary)
+                          }
+                          HStack {
                               Text("Haptics")
                               Spacer()
                               Text(settings.settings.haptics ? "On" : "Off")
@@ -1291,6 +1688,48 @@ jobs:
                       }
                   }
                   .navigationTitle("Settings")
+              }
+          }
+
+          struct WatchDocsView: View {
+              @ObservedObject private var store = DocStore.shared
+
+              var body: some View {
+                  List {
+                      if store.docs.isEmpty {
+                          Text("No documents yet. Send a PDF or text file from the iPhone app, Files tab.")
+                              .font(.caption2)
+                              .foregroundColor(.secondary)
+                      }
+                      ForEach(store.docs) { d in
+                          NavigationLink {
+                              WatchDocReaderView(doc: d)
+                          } label: {
+                              Text(d.title).font(.caption).lineLimit(2)
+                          }
+                      }
+                      .onDelete { offsets in
+                          for i in offsets {
+                              let id = store.docs[i].id
+                              DocStore.shared.removeLocal(id: id)
+                              Sync.shared.confirmDocRemoved(id)
+                          }
+                      }
+                  }
+                  .navigationTitle("Documents")
+              }
+          }
+
+          struct WatchDocReaderView: View {
+              let doc: DocItem
+
+              var body: some View {
+                  ScrollView {
+                      Text(DocStore.shared.text(for: doc))
+                          .font(.footnote)
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                  }
+                  .navigationTitle(doc.title)
               }
           }
           WAEOF
@@ -1348,6 +1787,7 @@ jobs:
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.wristaudio.watchkitapp
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
                   MARKETING_VERSION: "1.0"
                   CURRENT_PROJECT_VERSION: "1"
                   SWIFT_VERSION: "5.0"
@@ -1391,6 +1831,12 @@ jobs:
           open(d + "/icon.png", "wb").write(png)
           open(d + "/Contents.json", "w").write('{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}')
           open("Phone/Assets.xcassets/Contents.json", "w").write('{"info":{"author":"xcode","version":1}}')
+
+          wd = "Watch/Assets.xcassets/AppIcon.appiconset"
+          os.makedirs(wd, exist_ok=True)
+          open(wd + "/icon.png", "wb").write(png)
+          open(wd + "/Contents.json", "w").write('{"images":[{"filename":"icon.png","idiom":"universal","platform":"watchos","size":"1024x1024"}],"info":{"author":"xcode","version":1}}')
+          open("Watch/Assets.xcassets/Contents.json", "w").write('{"info":{"author":"xcode","version":1}}')
           WAEOF
 
       - name: Make icons
