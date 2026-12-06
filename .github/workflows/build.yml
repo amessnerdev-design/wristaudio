@@ -1237,7 +1237,7 @@ jobs:
               }
           }
           WAEOF
-          cat > Phone/Docs.swift <<'WAEOF'
+          cat > Phone/FilesUI.swift <<'WAEOF'
           import SwiftUI
           import UniformTypeIdentifiers
           import PDFKit
