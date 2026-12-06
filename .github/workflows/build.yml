@@ -1124,17 +1124,13 @@ jobs:
                                   delete(library.tracks[i])
                               }
                           }
-                      }
-                      .navigationTitle("WristAudio")
-                      .toolbar {
-                          ToolbarItem(placement: .topBarTrailing) {
-                              NavigationLink {
-                                  WatchSettingsView()
-                              } label: {
-                                  Image(systemName: "gear")
-                              }
+                          NavigationLink {
+                              WatchSettingsView()
+                          } label: {
+                              Label("Settings", systemImage: "gear")
                           }
                       }
+                      .navigationTitle("WristAudio")
                   }
               }
 
