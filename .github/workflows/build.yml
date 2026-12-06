@@ -56,7 +56,19 @@ jobs:
 
           final class SettingsStore: ObservableObject {
               static let shared = SettingsStore()
-              @Published var settings: WASettings { didSet { save() } }
+              @Published var settings: WASettings {
+                  didSet {
+                      save()
+                      if !suppress { Sync.shared.settingsChanged() }
+                  }
+              }
+              var suppress = false
+
+              func applyRemote(_ s: WASettings) {
+                  suppress = true
+                  settings = s
+                  suppress = false
+              }
               private let key = "wristaudio.settings"
 
               init() {
@@ -227,6 +239,17 @@ jobs:
                   WCSession.default.activate()
               }
 
+              func settingsChanged() {
+                  #if os(iOS)
+                  pushContext()
+                  #else
+                  guard WCSession.isSupported() else { return }
+                  if let d = try? JSONEncoder().encode(SettingsStore.shared.settings) {
+                      WCSession.default.transferUserInfo(["settings": d])
+                  }
+                  #endif
+              }
+
               // MARK: Phone -> watch
 
               #if os(iOS)
@@ -307,6 +330,16 @@ jobs:
                   WCSession.default.transferUserInfo(["docRemoved": id])
               }
 
+              func confirmMediaAdded(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["mediaAdded": id])
+              }
+
+              func confirmMediaRemoved(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["mediaRemoved": id])
+              }
+
               func confirmRemoved(_ id: String) {
                   guard WCSession.isSupported() else { return }
                   WCSession.default.transferUserInfo(["removed": id])
@@ -338,7 +371,7 @@ jobs:
               private func applyContext(_ ctx: [String: Any]) {
                   if let d = ctx["settings"] as? Data,
                      let s = try? JSONDecoder().decode(WASettings.self, from: d) {
-                      SettingsStore.shared.settings = s
+                      SettingsStore.shared.applyRemote(s)
                   }
                   if let n = ctx["incoming"] as? Int {
                       incoming = n
@@ -372,6 +405,16 @@ jobs:
                       if let id = userInfo["removed"] as? String {
                           LibraryStore.shared.markOffWatch(id)
                       }
+                      if let d = userInfo["settings"] as? Data,
+                         let s = try? JSONDecoder().decode(WASettings.self, from: d) {
+                          SettingsStore.shared.applyRemote(s)
+                      }
+                      if let id = userInfo["mediaAdded"] as? String {
+                          MediaStore.shared.markOnWatch(id)
+                      }
+                      if let id = userInfo["mediaRemoved"] as? String {
+                          MediaStore.shared.markOffWatch(id)
+                      }
                       if let id = userInfo["docAdded"] as? String {
                           DocStore.shared.markOnWatch(id)
                       }
@@ -387,6 +430,19 @@ jobs:
 
               #if os(watchOS)
               func session(_ session: WCSession, didReceive file: WCSessionFile) {
+                  if let pd = file.metadata?["docPage"] as? Data,
+                     let pdoc = try? JSONDecoder().decode(DocItem.self, from: pd),
+                     let idx = file.metadata?["index"] as? Int {
+                      let done = DocStore.shared.addPage(pdoc, index: idx, from: file.fileURL)
+                      if done { confirmDocAdded(pdoc.id) }
+                      return
+                  }
+                  if let md = file.metadata?["media"] as? Data,
+                     let item = try? JSONDecoder().decode(MediaItem.self, from: md) {
+                      let ok = MediaStore.shared.addReceived(item, from: file.fileURL)
+                      if ok { confirmMediaAdded(item.id) }
+                      return
+                  }
                   if let dd = file.metadata?["doc"] as? Data,
                      let doc = try? JSONDecoder().decode(DocItem.self, from: dd) {
                       let ok = DocStore.shared.addReceived(doc, from: file.fileURL)
@@ -409,6 +465,9 @@ jobs:
 
               func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
                   DispatchQueue.main.async {
+                      if let id = userInfo["deleteMedia"] as? String {
+                          MediaStore.shared.removeLocal(id: id)
+                      }
                       if let id = userInfo["deleteDoc"] as? String {
                           DocStore.shared.removeLocal(id: id)
                       }
@@ -677,6 +736,7 @@ jobs:
               var kind: String   // "pdf" or "txt"
               var fileSize: Int64
               var addedAt: Date
+              var pageCount: Int? = nil
           }
 
           final class DocStore: ObservableObject {
@@ -726,6 +786,7 @@ jobs:
               func removeLocal(id: String) {
                   guard let d = docs.first(where: { $0.id == id }) else { return }
                   try? FileManager.default.removeItem(at: url(for: d))
+                  try? FileManager.default.removeItem(at: dir.appendingPathComponent(d.id + "_pages"))
                   docs.removeAll { $0.id == id }
                   #if os(iOS)
                   onWatch.remove(id)
@@ -766,6 +827,28 @@ jobs:
               #endif
 
               #if os(watchOS)
+              func pageURL(_ d: DocItem, _ i: Int) -> URL {
+                  dir.appendingPathComponent(d.id + "_pages").appendingPathComponent("\(i).jpg")
+              }
+
+              /// Stores one page image. Returns true once every page has arrived.
+              func addPage(_ d: DocItem, index: Int, from tmp: URL) -> Bool {
+                  let pd = dir.appendingPathComponent(d.id + "_pages")
+                  try? FileManager.default.createDirectory(at: pd, withIntermediateDirectories: true)
+                  let dst = pageURL(d, index)
+                  try? FileManager.default.removeItem(at: dst)
+                  try? FileManager.default.copyItem(at: tmp, to: dst)
+                  let n = d.pageCount ?? 0
+                  let complete = n > 0 && (0..<n).allSatisfy { FileManager.default.fileExists(atPath: pageURL(d, $0).path) }
+                  DispatchQueue.main.sync {
+                      if !docs.contains(where: { $0.id == d.id }) {
+                          docs.append(d)
+                          save()
+                      }
+                  }
+                  return complete
+              }
+
               @discardableResult
               func addReceived(_ d: DocItem, from tmp: URL) -> Bool {
                   let dst = dir.appendingPathComponent(d.fileName)
@@ -784,6 +867,154 @@ jobs:
               }
               #endif
           }
+          WAEOF
+          cat > Shared/Media.swift <<'WAEOF'
+          import Foundation
+          import SwiftUI
+          #if os(iOS)
+          import UIKit
+          import AVFoundation
+          #endif
+
+          struct MediaItem: Codable, Identifiable, Hashable {
+              var id: String
+              var title: String
+              var fileName: String
+              var kind: String   // "photo" or "video"
+              var duration: Double
+              var fileSize: Int64
+              var addedAt: Date
+          }
+
+          final class MediaStore: ObservableObject {
+              static let shared = MediaStore()
+
+              @Published private(set) var items: [MediaItem] = []
+              #if os(iOS)
+              @Published private(set) var onWatch: Set<String> = []
+              #endif
+
+              let dir: URL
+              private let indexURL: URL
+              private let onWatchKey = "wristaudio.mediaOnWatch"
+
+              init() {
+                  let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  dir = base.appendingPathComponent("Media", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  indexURL = base.appendingPathComponent("media.json")
+                  if let d = try? Data(contentsOf: indexURL),
+                     let t = try? JSONDecoder().decode([MediaItem].self, from: d) {
+                      items = t
+                  }
+                  #if os(iOS)
+                  onWatch = Set(UserDefaults.standard.stringArray(forKey: onWatchKey) ?? [])
+                  #endif
+              }
+
+              func url(for m: MediaItem) -> URL { dir.appendingPathComponent(m.fileName) }
+              func thumbURL(for m: MediaItem) -> URL { dir.appendingPathComponent(m.id + "_t.jpg") }
+
+              private func save() {
+                  if let d = try? JSONEncoder().encode(items) {
+                      try? d.write(to: indexURL, options: .atomic)
+                  }
+                  #if os(iOS)
+                  UserDefaults.standard.set(Array(onWatch), forKey: onWatchKey)
+                  #endif
+              }
+
+              func removeLocal(id: String) {
+                  guard let m = items.first(where: { $0.id == id }) else { return }
+                  try? FileManager.default.removeItem(at: url(for: m))
+                  try? FileManager.default.removeItem(at: thumbURL(for: m))
+                  items.removeAll { $0.id == id }
+                  #if os(iOS)
+                  onWatch.remove(id)
+                  #endif
+                  save()
+              }
+
+              #if os(iOS)
+              func markOnWatch(_ id: String) { onWatch.insert(id); save() }
+              func markOffWatch(_ id: String) { onWatch.remove(id); save() }
+
+              func addPhoto(data: Data, title: String) -> MediaItem? {
+                  guard let img = UIImage(data: data),
+                        let full = scaledJPEG(img, maxDim: 3000, q: 0.9),
+                        let thumb = scaledJPEG(img, maxDim: 360, q: 0.7) else { return nil }
+                  let id = UUID().uuidString
+                  let fileName = id + ".jpg"
+                  do {
+                      try full.write(to: dir.appendingPathComponent(fileName))
+                      try thumb.write(to: dir.appendingPathComponent(id + "_t.jpg"))
+                  } catch { return nil }
+                  let item = MediaItem(id: id, title: title, fileName: fileName, kind: "photo",
+                                       duration: 0, fileSize: Int64(full.count), addedAt: Date())
+                  items.append(item)
+                  save()
+                  return item
+              }
+
+              func addVideo(from src: URL, title: String) -> MediaItem? {
+                  let id = UUID().uuidString
+                  let ext = src.pathExtension.isEmpty ? "mov" : src.pathExtension
+                  let fileName = id + "." + ext
+                  let dst = dir.appendingPathComponent(fileName)
+                  do { try FileManager.default.copyItem(at: src, to: dst) } catch { return nil }
+                  let asset = AVURLAsset(url: dst)
+                  let dur = CMTimeGetSeconds(asset.duration)
+                  let gen = AVAssetImageGenerator(asset: asset)
+                  gen.appliesPreferredTrackTransform = true
+                  gen.maximumSize = CGSize(width: 480, height: 480)
+                  if let cg = try? gen.copyCGImage(at: .zero, actualTime: nil),
+                     let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.7) {
+                      try? data.write(to: dir.appendingPathComponent(id + "_t.jpg"))
+                  }
+                  let size = (try? FileManager.default.attributesOfItem(atPath: dst.path)[.size] as? Int64) ?? 0
+                  let item = MediaItem(id: id, title: title, fileName: fileName, kind: "video",
+                                       duration: dur.isFinite ? dur : 0, fileSize: size, addedAt: Date())
+                  items.append(item)
+                  save()
+                  return item
+              }
+              #endif
+
+              #if os(watchOS)
+              @discardableResult
+              func addReceived(_ m: MediaItem, from tmp: URL) -> Bool {
+                  let dst = dir.appendingPathComponent(m.fileName)
+                  do {
+                      if FileManager.default.fileExists(atPath: dst.path) {
+                          try FileManager.default.removeItem(at: dst)
+                      }
+                      try FileManager.default.copyItem(at: tmp, to: dst)
+                  } catch { return false }
+                  DispatchQueue.main.sync {
+                      items.removeAll { $0.id == m.id }
+                      items.append(m)
+                      items.sort { $0.addedAt < $1.addedAt }
+                      save()
+                  }
+                  return true
+              }
+              #endif
+          }
+
+          #if os(iOS)
+          func scaledJPEG(_ img: UIImage, maxDim: CGFloat, q: CGFloat) -> Data? {
+              let longest = max(img.size.width, img.size.height)
+              guard longest > 0 else { return nil }
+              let s = min(1, maxDim / longest)
+              let size = CGSize(width: img.size.width * s, height: img.size.height * s)
+              let fmt = UIGraphicsImageRendererFormat()
+              fmt.scale = 1
+              let out = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
+                  img.draw(in: CGRect(origin: .zero, size: size))
+              }
+              return out.jpegData(compressionQuality: q)
+          }
+          #endif
           WAEOF
           cat > Phone/PhoneApp.swift <<'WAEOF'
           import SwiftUI
@@ -822,6 +1053,9 @@ jobs:
                       DocsView()
                           .tabItem { Label("Files", systemImage: "doc.text") }
                           .tag(2)
+                      MediaView()
+                          .tabItem { Label("Media", systemImage: "photo.on.rectangle") }
+                          .tag(3)
                       SettingsView()
                           .tabItem { Label("Settings", systemImage: "gear") }
                           .tag(1)
@@ -1250,6 +1484,10 @@ jobs:
               func sendDoc(_ d: DocItem) {
                   guard WCSession.isSupported(),
                         WCSession.default.activationState == .activated else { return }
+                  if d.kind == "pdf" {
+                      sendPDFPages(d)
+                      return
+                  }
                   let text = DocStore.shared.plainText(for: d)
                   let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(d.id + ".txt")
                   guard (try? text.write(to: tmp, atomically: true, encoding: .utf8)) != nil else { return }
@@ -1258,6 +1496,30 @@ jobs:
                   wd.kind = "txt"
                   guard let meta = try? JSONEncoder().encode(wd) else { return }
                   _ = WCSession.default.transferFile(tmp, metadata: ["doc": meta])
+              }
+
+              /// Renders each PDF page to an image and sends them as one bundled document.
+              func sendPDFPages(_ d: DocItem) {
+                  let src = DocStore.shared.url(for: d)
+                  DispatchQueue.global(qos: .userInitiated).async {
+                      guard let pdf = PDFDocument(url: src), pdf.pageCount > 0 else { return }
+                      let n = min(pdf.pageCount, 100)
+                      var wd = d
+                      wd.pageCount = n
+                      guard let meta = try? JSONEncoder().encode(wd) else { return }
+                      for i in 0..<n {
+                          guard let page = pdf.page(at: i) else { continue }
+                          var b = page.bounds(for: .cropBox)
+                          if page.rotation % 180 != 0 { b = CGRect(x: 0, y: 0, width: b.height, height: b.width) }
+                          guard b.width > 0 else { continue }
+                          let w: CGFloat = 600
+                          let img = page.thumbnail(of: CGSize(width: w, height: w * b.height / b.width), for: .cropBox)
+                          guard let data = scaledJPEG(img, maxDim: 900, q: 0.65) else { continue }
+                          let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("\(d.id)_p\(i).jpg")
+                          guard (try? data.write(to: tmp)) != nil else { continue }
+                          _ = WCSession.default.transferFile(tmp, metadata: ["docPage": meta, "index": i])
+                      }
+                  }
               }
 
               func sendDeleteDoc(_ id: String) {
@@ -1296,7 +1558,7 @@ jobs:
                                           .font(.largeTitle)
                                           .foregroundColor(settings.accentColor)
                                       Text("No files yet").font(.headline)
-                                      Text("Import PDF or text files to read here, or send the text to your watch.")
+                                      Text("Import PDF or text files to read here, or send them to your watch. PDFs go as page images in one file.")
                                           .font(.footnote)
                                           .foregroundColor(.secondary)
                                           .multilineTextAlignment(.center)
@@ -1377,15 +1639,117 @@ jobs:
 
           // MARK: - Reader
 
-          struct PDFKitView: UIViewRepresentable {
-              let url: URL
-              func makeUIView(context: Context) -> PDFView {
-                  let v = PDFView()
-                  v.autoScales = true
-                  v.document = PDFDocument(url: url)
-                  return v
+          final class PDFController: ObservableObject {
+              let view = PDFView()
+              @Published var page = 1
+              @Published var pageCount = 0
+              @Published var matches: [PDFSelection] = []
+              @Published var matchIndex = 0
+              @Published var showThumbs = false
+
+              init(url: URL) {
+                  view.autoScales = true
+                  view.displayMode = .singlePageContinuous
+                  view.displayDirection = .vertical
+                  view.document = PDFDocument(url: url)
+                  pageCount = view.document?.pageCount ?? 0
+                  NotificationCenter.default.addObserver(forName: .PDFViewPageChanged, object: view, queue: .main) { [weak self] _ in
+                      guard let self = self, let p = self.view.currentPage, let d = self.view.document else { return }
+                      self.page = d.index(for: p) + 1
+                  }
               }
+
+              func go(_ n: Int) {
+                  guard let d = view.document, n >= 1, n <= d.pageCount, let p = d.page(at: n - 1) else { return }
+                  view.go(to: p)
+              }
+
+              func search(_ s: String) {
+                  guard let d = view.document, !s.isEmpty else {
+                      matches = []
+                      view.highlightedSelections = nil
+                      return
+                  }
+                  let m = d.findString(s, withOptions: .caseInsensitive)
+                  for x in m { x.color = .yellow }
+                  matches = m
+                  view.highlightedSelections = m
+                  matchIndex = 0
+                  focus()
+              }
+
+              func step(_ delta: Int) {
+                  guard !matches.isEmpty else { return }
+                  matchIndex = (matchIndex + delta + matches.count) % matches.count
+                  focus()
+              }
+
+              private func focus() {
+                  guard matchIndex < matches.count else { return }
+                  let s = matches[matchIndex]
+                  view.setCurrentSelection(s, animate: true)
+                  view.go(to: s)
+              }
+          }
+
+          struct PDFViewRep: UIViewRepresentable {
+              let controller: PDFController
+              func makeUIView(context: Context) -> PDFView { controller.view }
               func updateUIView(_ uiView: PDFView, context: Context) {}
+          }
+
+          struct PDFThumbsRep: UIViewRepresentable {
+              let controller: PDFController
+              func makeUIView(context: Context) -> PDFThumbnailView {
+                  let t = PDFThumbnailView()
+                  t.pdfView = controller.view
+                  t.thumbnailSize = CGSize(width: 48, height: 64)
+                  t.layoutMode = .horizontal
+                  return t
+              }
+              func updateUIView(_ uiView: PDFThumbnailView, context: Context) {}
+          }
+
+          struct PDFReaderBody: View {
+              let doc: DocItem
+              @StateObject private var pdf: PDFController
+              @State private var query = ""
+              @State private var searchOn = false
+
+              init(doc: DocItem) {
+                  self.doc = doc
+                  _pdf = StateObject(wrappedValue: PDFController(url: DocStore.shared.url(for: doc)))
+              }
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      PDFViewRep(controller: pdf)
+                      if pdf.showThumbs {
+                          PDFThumbsRep(controller: pdf).frame(height: 80)
+                      }
+                      HStack(spacing: 18) {
+                          Button { pdf.go(pdf.page - 1) } label: { Image(systemName: "chevron.left") }
+                          Text("Page \(pdf.page) of \(pdf.pageCount)").font(.footnote)
+                          Button { pdf.go(pdf.page + 1) } label: { Image(systemName: "chevron.right") }
+                          Spacer()
+                          if !pdf.matches.isEmpty {
+                              Button { pdf.step(-1) } label: { Image(systemName: "chevron.up") }
+                              Text("\(pdf.matchIndex + 1)/\(pdf.matches.count)").font(.footnote)
+                              Button { pdf.step(1) } label: { Image(systemName: "chevron.down") }
+                          }
+                      }
+                      .padding(.horizontal)
+                      .padding(.vertical, 8)
+                      .background(.bar)
+                  }
+                  .searchable(text: $query, isPresented: $searchOn, placement: .navigationBarDrawer(displayMode: .automatic))
+                  .onSubmit(of: .search) { pdf.search(query) }
+                  .toolbar {
+                      ToolbarItem(placement: .navigationBarTrailing) {
+                          Button { pdf.showThumbs.toggle() } label: { Image(systemName: "square.grid.2x2") }
+                      }
+                  }
+              }
           }
 
           struct DocReaderView: View {
@@ -1396,8 +1760,7 @@ jobs:
               var body: some View {
                   Group {
                       if doc.kind == "pdf" {
-                          PDFKitView(url: DocStore.shared.url(for: doc))
-                              .ignoresSafeArea(edges: .bottom)
+                          PDFReaderBody(doc: doc)
                       } else {
                           ScrollView {
                               Text(DocStore.shared.text(for: doc))
@@ -1422,9 +1785,238 @@ jobs:
               }
           }
           WAEOF
+          cat > Phone/MediaUI.swift <<'WAEOF'
+          import SwiftUI
+          import PhotosUI
+          import AVKit
+          import UniformTypeIdentifiers
+          import WatchConnectivity
+
+          struct PickedMovie: Transferable {
+              let url: URL
+              static var transferRepresentation: some TransferRepresentation {
+                  FileRepresentation(contentType: .movie) { m in
+                      SentTransferredFile(m.url)
+                  } importing: { received in
+                      let dst = FileManager.default.temporaryDirectory
+                          .appendingPathComponent(UUID().uuidString + "." + (received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension))
+                      try FileManager.default.copyItem(at: received.file, to: dst)
+                      return PickedMovie(url: dst)
+                  }
+              }
+          }
+
+          extension Sync {
+              func sendMedia(_ m: MediaItem) {
+                  guard WCSession.isSupported(),
+                        WCSession.default.activationState == .activated else { return }
+                  let src = MediaStore.shared.url(for: m)
+                  var wm = m
+                  if m.kind == "photo" {
+                      guard let img = UIImage(contentsOfFile: src.path),
+                            let data = scaledJPEG(img, maxDim: 900, q: 0.7) else { return }
+                      let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(m.id + "_w.jpg")
+                      guard (try? data.write(to: tmp)) != nil else { return }
+                      wm.fileName = m.id + ".jpg"
+                      transferMedia(tmp, wm)
+                  } else {
+                      let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(m.id + "_w.mp4")
+                      try? FileManager.default.removeItem(at: tmp)
+                      let asset = AVURLAsset(url: src)
+                      if let ex = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset640x480) {
+                          ex.outputURL = tmp
+                          ex.outputFileType = .mp4
+                          var small = wm
+                          small.fileName = m.id + ".mp4"
+                          ex.exportAsynchronously {
+                              if ex.status == .completed {
+                                  self.transferMedia(tmp, small)
+                              } else {
+                                  self.transferMedia(src, wm)
+                              }
+                          }
+                      } else {
+                          transferMedia(src, wm)
+                      }
+                  }
+              }
+
+              func transferMedia(_ url: URL, _ item: MediaItem) {
+                  guard let meta = try? JSONEncoder().encode(item) else { return }
+                  _ = WCSession.default.transferFile(url, metadata: ["media": meta])
+              }
+
+              func sendDeleteMedia(_ id: String) {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.transferUserInfo(["deleteMedia": id])
+              }
+          }
+
+          struct MediaCell: View {
+              @EnvironmentObject var settings: SettingsStore
+              @ObservedObject private var store = MediaStore.shared
+              let item: MediaItem
+
+              var body: some View {
+                  Color.clear
+                      .aspectRatio(1, contentMode: .fit)
+                      .overlay(
+                          Group {
+                              if let img = UIImage(contentsOfFile: store.thumbURL(for: item).path) {
+                                  Image(uiImage: img).resizable().scaledToFill()
+                              } else {
+                                  Color.gray.opacity(0.3)
+                              }
+                          }
+                      )
+                      .clipped()
+                      .overlay(alignment: .bottomLeading) {
+                          if item.kind == "video" {
+                              HStack(spacing: 3) {
+                                  Image(systemName: "play.fill")
+                                  Text(fmtTime(item.duration))
+                              }
+                              .font(.caption2).foregroundColor(.white)
+                              .padding(4)
+                              .background(Color.black.opacity(0.55))
+                              .cornerRadius(4)
+                              .padding(4)
+                          }
+                      }
+                      .overlay(alignment: .topTrailing) {
+                          if store.onWatch.contains(item.id) {
+                              Image(systemName: "applewatch")
+                                  .font(.caption)
+                                  .foregroundColor(.green)
+                                  .padding(4)
+                                  .background(Color.black.opacity(0.55))
+                                  .clipShape(Circle())
+                                  .padding(4)
+                          }
+                      }
+              }
+          }
+
+          struct MediaView: View {
+              @EnvironmentObject var settings: SettingsStore
+              @ObservedObject private var store = MediaStore.shared
+              @State private var picks: [PhotosPickerItem] = []
+              @State private var viewing: MediaItem?
+              @State private var status: String?
+
+              private let columns = [GridItem(.adaptive(minimum: 100), spacing: 3)]
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          if let s = status {
+                              Text(s).font(.footnote).foregroundColor(.secondary).padding(.top, 8)
+                          }
+                          if store.items.isEmpty {
+                              VStack(spacing: 10) {
+                                  Image(systemName: "photo.on.rectangle")
+                                      .font(.largeTitle)
+                                      .foregroundColor(settings.accentColor)
+                                  Text("No photos or videos yet").font(.headline)
+                                  Text("Tap + to import. Long-press an item to send it to your watch. Items are shrunk to fit the watch screen when sent.")
+                                      .font(.footnote)
+                                      .foregroundColor(.secondary)
+                                      .multilineTextAlignment(.center)
+                                      .padding(.horizontal, 30)
+                              }
+                              .padding(.top, 80)
+                          }
+                          LazyVGrid(columns: columns, spacing: 3) {
+                              ForEach(store.items) { m in
+                                  MediaCell(item: m)
+                                      .onTapGesture { viewing = m }
+                                      .contextMenu {
+                                          Button {
+                                              Sync.shared.sendMedia(m)
+                                          } label: { Label("Send to watch", systemImage: "applewatch") }
+                                          Button(role: .destructive) {
+                                              Sync.shared.sendDeleteMedia(m.id)
+                                              store.removeLocal(id: m.id)
+                                          } label: { Label("Delete", systemImage: "trash") }
+                                      }
+                              }
+                          }
+                          .padding(3)
+                      }
+                      .navigationTitle("Media")
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarLeading) {
+                              PhotosPicker(selection: $picks, matching: .any(of: [.images, .videos])) {
+                                  Image(systemName: "plus")
+                              }
+                          }
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button {
+                                  for m in store.items where !store.onWatch.contains(m.id) {
+                                      Sync.shared.sendMedia(m)
+                                  }
+                              } label: { Image(systemName: "applewatch.radiowaves.left.and.right") }
+                              .disabled(store.items.isEmpty)
+                          }
+                      }
+                      .onChange(of: picks) { items in
+                          guard !items.isEmpty else { return }
+                          Task { await importItems(items) }
+                      }
+                      .fullScreenCover(item: $viewing) { m in
+                          MediaViewer(item: m)
+                      }
+                  }
+              }
+
+              @MainActor
+              private func importItems(_ items: [PhotosPickerItem]) async {
+                  status = "Importing…"
+                  let f = DateFormatter()
+                  f.dateFormat = "MMM d, h:mm a"
+                  for it in items {
+                      let title = f.string(from: Date())
+                      if it.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
+                          if let mv = try? await it.loadTransferable(type: PickedMovie.self) {
+                              _ = MediaStore.shared.addVideo(from: mv.url, title: title)
+                              try? FileManager.default.removeItem(at: mv.url)
+                          }
+                      } else if let data = try? await it.loadTransferable(type: Data.self) {
+                          _ = MediaStore.shared.addPhoto(data: data, title: title)
+                      }
+                  }
+                  picks = []
+                  status = nil
+              }
+          }
+
+          struct MediaViewer: View {
+              @Environment(\.dismiss) private var dismiss
+              let item: MediaItem
+
+              var body: some View {
+                  ZStack(alignment: .topTrailing) {
+                      Color.black.ignoresSafeArea()
+                      if item.kind == "video" {
+                          VideoPlayer(player: AVPlayer(url: MediaStore.shared.url(for: item)))
+                              .ignoresSafeArea()
+                      } else if let img = UIImage(contentsOfFile: MediaStore.shared.url(for: item).path) {
+                          Image(uiImage: img).resizable().scaledToFit()
+                      }
+                      Button { dismiss() } label: {
+                          Image(systemName: "xmark.circle.fill")
+                              .font(.title)
+                              .foregroundColor(.white.opacity(0.85))
+                              .padding()
+                      }
+                  }
+              }
+          }
+          WAEOF
           cat > Watch/WatchApp.swift <<'WAEOF'
           import SwiftUI
           import WatchKit
+          import AVKit
 
           @main
           struct WristAudioWatchApp: App {
@@ -1507,6 +2099,11 @@ jobs:
                               WatchDocsView()
                           } label: {
                               Label("Documents", systemImage: "doc.text")
+                          }
+                          NavigationLink {
+                              WatchMediaView()
+                          } label: {
+                              Label("Photos & Videos", systemImage: "photo.on.rectangle")
                           }
                           NavigationLink {
                               WatchSettingsView()
@@ -1646,48 +2243,124 @@ jobs:
 
           struct WatchSettingsView: View {
               @EnvironmentObject var settings: SettingsStore
+              private let accents = ["orange", "blue", "green", "pink", "purple", "red"]
+              private let speeds = [0.75, 1.0, 1.25, 1.5, 2.0]
 
               var body: some View {
                   List {
-                      Section("Synced from iPhone") {
-                          HStack {
-                              Text("Accent")
-                              Spacer()
-                              Text(settings.settings.accent.capitalized)
-                                  .foregroundColor(.secondary)
-                          }
-                          HStack {
-                              Text("Speed")
-                              Spacer()
-                              Text(String(format: "%.2gx", settings.settings.speed))
-                                  .foregroundColor(.secondary)
-                          }
-                          HStack {
-                              Text("Auto-play")
-                              Spacer()
-                              Text(settings.settings.autoplay ? "On" : "Off")
-                                  .foregroundColor(.secondary)
-                          }
-                          HStack {
-                              Text("Speaker fallback")
-                              Spacer()
-                              Text(settings.settings.speakerFallback ? "On" : "Off")
-                                  .foregroundColor(.secondary)
-                          }
-                          HStack {
-                              Text("Haptics")
-                              Spacer()
-                              Text(settings.settings.haptics ? "On" : "Off")
-                                  .foregroundColor(.secondary)
+                      Picker("Accent", selection: $settings.settings.accent) {
+                          ForEach(accents, id: \.self) { a in
+                              Text(a.capitalized).tag(a)
                           }
                       }
-                      Section {
-                          Text("Change these in the iPhone app, Settings tab.")
+                      Picker("Default speed", selection: $settings.settings.speed) {
+                          ForEach(speeds, id: \.self) { s in
+                              Text(String(format: "%.2gx", s)).tag(s)
+                          }
+                      }
+                      Toggle("Auto-play", isOn: $settings.settings.autoplay)
+                      Toggle("Speaker fallback", isOn: $settings.settings.speakerFallback)
+                      Toggle("Haptics", isOn: $settings.settings.haptics)
+                      Text("Changes sync to the iPhone app. Speaker fallback off means headphones only.")
+                          .font(.caption2)
+                          .foregroundColor(.secondary)
+                  }
+                  .navigationTitle("Settings")
+              }
+          }
+
+          struct ZoomImageView: View {
+              let url: URL
+              @State private var zoomed = false
+
+              var body: some View {
+                  let w = WKInterfaceDevice.current().screenBounds.width
+                  ScrollView(zoomed ? [.vertical, .horizontal] : [.vertical]) {
+                      if let img = UIImage(contentsOfFile: url.path) {
+                          Image(uiImage: img)
+                              .resizable()
+                              .scaledToFit()
+                              .frame(width: zoomed ? w * 2.2 : w)
+                              .onTapGesture(count: 2) { zoomed.toggle() }
+                      } else {
+                          Text("Missing image").font(.caption2)
+                      }
+                  }
+              }
+          }
+
+          struct WatchPDFView: View {
+              let doc: DocItem
+              @State private var page = 0
+
+              var body: some View {
+                  TabView(selection: $page) {
+                      ForEach(0..<(doc.pageCount ?? 0), id: \.self) { i in
+                          ZoomImageView(url: DocStore.shared.pageURL(doc, i))
+                              .tag(i)
+                      }
+                  }
+                  .tabViewStyle(.page)
+                  .navigationTitle("\(page + 1)/\(doc.pageCount ?? 0)")
+                  .navigationBarTitleDisplayMode(.inline)
+              }
+          }
+
+          struct WatchMediaView: View {
+              @ObservedObject private var store = MediaStore.shared
+
+              var body: some View {
+                  List {
+                      if store.items.isEmpty {
+                          Text("No photos or videos yet. Send some from the iPhone app, Media tab.")
                               .font(.caption2)
                               .foregroundColor(.secondary)
                       }
+                      ForEach(store.items) { m in
+                          NavigationLink {
+                              WatchMediaViewer(item: m)
+                          } label: {
+                              HStack(spacing: 8) {
+                                  if m.kind == "photo", let img = UIImage(contentsOfFile: store.url(for: m).path) {
+                                      Image(uiImage: img)
+                                          .resizable()
+                                          .scaledToFill()
+                                          .frame(width: 36, height: 36)
+                                          .clipped()
+                                          .cornerRadius(6)
+                                  } else {
+                                      Image(systemName: "play.rectangle.fill")
+                                          .frame(width: 36, height: 36)
+                                  }
+                                  VStack(alignment: .leading, spacing: 0) {
+                                      Text(m.title).font(.caption).lineLimit(1)
+                                      Text(m.kind == "video" ? fmtTime(m.duration) : "Photo")
+                                          .font(.caption2).foregroundColor(.secondary)
+                                  }
+                              }
+                          }
+                      }
+                      .onDelete { offsets in
+                          for i in offsets {
+                              let id = store.items[i].id
+                              MediaStore.shared.removeLocal(id: id)
+                              Sync.shared.confirmMediaRemoved(id)
+                          }
+                      }
                   }
-                  .navigationTitle("Settings")
+                  .navigationTitle("Media")
+              }
+          }
+
+          struct WatchMediaViewer: View {
+              let item: MediaItem
+
+              var body: some View {
+                  if item.kind == "video" {
+                      VideoPlayer(player: AVPlayer(url: MediaStore.shared.url(for: item)))
+                  } else {
+                      ZoomImageView(url: MediaStore.shared.url(for: item))
+                  }
               }
           }
 
@@ -1703,9 +2376,22 @@ jobs:
                       }
                       ForEach(store.docs) { d in
                           NavigationLink {
-                              WatchDocReaderView(doc: d)
+                              if d.kind == "pdf" {
+                                  WatchPDFView(doc: d)
+                              } else {
+                                  WatchDocReaderView(doc: d)
+                              }
                           } label: {
-                              Text(d.title).font(.caption).lineLimit(2)
+                              HStack(spacing: 6) {
+                                  Image(systemName: d.kind == "pdf" ? "doc.richtext" : "doc.text")
+                                      .font(.caption2)
+                                  VStack(alignment: .leading, spacing: 0) {
+                                      Text(d.title).font(.caption).lineLimit(2)
+                                      if let n = d.pageCount {
+                                          Text("\(n) pages").font(.caption2).foregroundColor(.secondary)
+                                      }
+                                  }
+                              }
                           }
                       }
                       .onDelete { offsets in
