@@ -1742,7 +1742,7 @@ jobs:
                       .padding(.vertical, 8)
                       .background(.bar)
                   }
-                  .searchable(text: $query, isPresented: $searchOn, placement: .navigationBarDrawer(displayMode: .automatic))
+                  .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic))
                   .onSubmit(of: .search) { pdf.search(query) }
                   .toolbar {
                       ToolbarItem(placement: .navigationBarTrailing) {
